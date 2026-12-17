@@ -5,7 +5,7 @@
 #pragma semicolon 1
 
 #define PLUGIN_NAME "KGB Admin color chat"
-#define PLUGIN_VERSION "1.2"
+#define PLUGIN_VERSION "1.3"
 #define PLUGIN_AUTHOR "KGB Hosting"
 
 #define CONFIG_FILE "addons/amxmodx/configs/kgb_admin_color_chat.cfg"
@@ -17,12 +17,23 @@
 #define HUD_COLOR_COUNT 10
 #define HUD_POSITION_COUNT 4
 
+enum ChatScope
+{
+	ChatOther,
+	ChatPublic,
+	ChatTeam
+};
+
 new g_SayText;
 new g_CvarBroadcasts;
 new g_CvarAdminChat;
 new g_CvarPrivateMessages;
 new g_CvarLogging;
 new g_CvarServerName;
+new g_CvarListenPublic;
+new g_CvarListenTeam;
+new g_CvarListenFlags;
+new g_CvarAllChat;
 new g_CvarShowActivity;
 new g_CvarFloodTime;
 new g_AdminChatFlag = ADMIN_CHAT;
@@ -90,6 +101,9 @@ public plugin_init()
 	g_CvarPrivateMessages = register_cvar("kgb_acc_private_messages", "1");
 	g_CvarLogging = register_cvar("kgb_acc_logging", "1");
 	g_CvarServerName = register_cvar("kgb_acc_server_name", "");
+	g_CvarListenPublic = register_cvar("kgb_acc_listen_public", "0");
+	g_CvarListenTeam = register_cvar("kgb_acc_listen_team", "0");
+	g_CvarListenFlags = register_cvar("kgb_acc_listen_flags", "n");
 
 	CreateDefaultConfig();
 	server_cmd("exec %s", CONFIG_FILE);
@@ -119,6 +133,149 @@ public plugin_cfg()
 	{
 		g_CvarFloodTime = register_cvar("amx_flood_time", "0.75");
 	}
+
+	if (is_plugin_loaded("adminlisten.amxx", true) != -1 || is_plugin_loaded("AdminListen") != -1)
+	{
+		server_print("[KGB] Built-in chat monitoring disabled. Remove standalone AdminListen and change maps to use it.");
+		return;
+	}
+
+	g_CvarAllChat = get_cvar_pointer("sv_allchat");
+	register_event("SayText", "OnPlayerChat", "b");
+}
+
+// Observe the game's copy to the speaker once. Commands consumed by chat
+// handlers never produce this echo. read_datanum includes recipient slot 0.
+public OnPlayerChat(recipient)
+{
+	new fields = read_datanum() - 1;
+	new sender = read_data(1);
+	if (fields < 4 || fields > 5 || sender != recipient)
+	{
+		return;
+	}
+
+	if (!is_user_connected(sender) || is_user_bot(sender) || is_user_hltv(sender))
+	{
+		return;
+	}
+
+	new formatKey[SMALL_BUFFER], nameField[32];
+	read_data(2, formatKey, charsmax(formatKey));
+	read_data(3, nameField, charsmax(nameField));
+	new ChatScope:scope = PlayerChatScope(formatKey);
+	if (nameField[0] || scope == ChatOther)
+	{
+		return;
+	}
+
+	new enabled[3];
+	get_pcvar_string(scope == ChatTeam ? g_CvarListenTeam : g_CvarListenPublic, enabled, charsmax(enabled));
+	if (!equal(enabled, "1"))
+	{
+		return;
+	}
+
+	new flags[27];
+	get_pcvar_string(g_CvarListenFlags, flags, charsmax(flags));
+	new required = ListenFlagMask(flags);
+	if (!required)
+	{
+		return;
+	}
+
+	new text[CHAT_BUFFER], location[CHAT_BUFFER];
+	read_data(4, text, charsmax(text));
+	if (fields == 5)
+	{
+		read_data(5, location, charsmax(location));
+	}
+
+	// One byte for the sender, three string terminators and an optional place.
+	new bytes = 4 + strlen(formatKey) + strlen(text);
+	if (fields == 5)
+	{
+		bytes += strlen(location) + 1;
+	}
+	if (!text[0] || bytes > CHAT_BUFFER)
+	{
+		return;
+	}
+
+	new bool:allChat = g_CvarAllChat && get_pcvar_float(g_CvarAllChat) != 0.0;
+	new senderTeam = get_user_team(sender);
+	new senderAlive = is_user_alive(sender);
+	new players[MAX_SERVER_PLAYERS], count;
+	get_players(players, count, "ch");
+	for (new i = 0; i < count; i++)
+	{
+		new admin = players[i];
+		if (admin == sender || !CanListen(get_user_flags(admin), required))
+		{
+			continue;
+		}
+
+		if (!NeedsChatCopy(scope, allChat, get_user_team(admin) == senderTeam, is_user_alive(admin) == senderAlive))
+		{
+			continue;
+		}
+
+		message_begin(MSG_ONE, g_SayText, _, admin);
+		write_byte(sender);
+		write_string(formatKey);
+		write_string("");
+		write_string(text);
+		if (fields == 5)
+		{
+			write_string(location);
+		}
+		message_end();
+	}
+}
+
+stock ChatScope:PlayerChatScope(const key[])
+{
+	if (equal(key, "#Cstrike_Chat_All") || equal(key, "#Cstrike_Chat_AllDead") || equal(key, "#Cstrike_Chat_AllSpec"))
+	{
+		return ChatPublic;
+	}
+
+	if (equal(key, "#Cstrike_Chat_CT") || equal(key, "#Cstrike_Chat_T") || equal(key, "#Cstrike_Chat_Spec")
+		|| equal(key, "#Cstrike_Chat_CT_Dead") || equal(key, "#Cstrike_Chat_T_Dead")
+		|| equal(key, "#Cstrike_Chat_CT_Loc") || equal(key, "#Cstrike_Chat_T_Loc")
+		|| equal(key, "^x01(Counter-Terrorist) ^x03%s1^x01 @ ^x04%s3^x01 :  %s2")
+		|| equal(key, "^x01(Terrorist) ^x03%s1^x01 @ ^x04%s3^x01 :  %s2"))
+	{
+		return ChatTeam;
+	}
+
+	return ChatOther;
+}
+
+stock bool:NeedsChatCopy(ChatScope:scope, bool:allChat, bool:sameTeam, bool:sameLifeState)
+{
+	// sv_allchat overrides the alive/dead restriction but keeps teams separate.
+	return scope != ChatOther && ((scope == ChatTeam && !sameTeam) || (!allChat && !sameLifeState));
+}
+
+stock ListenFlagMask(const flags[])
+{
+	new mask = 0;
+	for (new i = 0; flags[i]; i++)
+	{
+		// Fail closed on bad input, truncation or the ordinary user flag z.
+		if (i >= 25 || flags[i] < 'a' || flags[i] > 'y')
+		{
+			return 0;
+		}
+		mask |= 1 << (flags[i] - 'a');
+	}
+	return mask;
+}
+
+stock bool:CanListen(flags, required)
+{
+	return required != 0 && !(flags & ADMIN_USER) && (flags & required) == required;
 }
 
 public SayHandler(id, level, cid)
@@ -1090,15 +1247,22 @@ stock CreateDefaultConfig()
 		return;
 	}
 
-	fputs(file, "; KGB Admin Color Chat^n");
-	fputs(file, "; This file is created automatically and is never overwritten.^n");
-	fputs(file, "; Use 1 to enable an option, 0 to disable it.^n");
+	fputs(file, "// KGB Admin Color Chat^n");
+	fputs(file, "// This file is created automatically and is never overwritten.^n");
+	fputs(file, "// Use 1 to enable an option, 0 to disable it.^n");
 	fputs(file, "^n");
 	fputs(file, "kgb_acc_broadcasts 1^n");
 	fputs(file, "kgb_acc_admin_chat 1^n");
 	fputs(file, "kgb_acc_private_messages 1^n");
 	fputs(file, "kgb_acc_logging 1^n");
 	fputs(file, "kgb_acc_server_name ^"^"^n");
+	fputs(file, "^n// AdminListen text monitoring. Disable standalone adminlisten.amxx first.^n");
+	fputs(file, "// Public chat across alive/dead groups, including spectators.^n");
+	fputs(file, "kgb_acc_listen_public 0^n");
+	fputs(file, "// Team chat normally hidden by team or alive/dead restrictions.^n");
+	fputs(file, "kgb_acc_listen_team 0^n");
+	fputs(file, "// Require all listed AMXX flags (lowercase a-y). Default n matches AdminListen.^n");
+	fputs(file, "kgb_acc_listen_flags ^"n^"^n");
 	fclose(file);
 
 	server_print("[KGB] Created %s", CONFIG_FILE);
